@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: flowdoctor-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: flowdoctor
+      POSTGRES_PASSWORD: flowdoctor_dev_password
+      POSTGRES_DB: flowdoctor
+    ports:
+      - "5433:5432"
+    volumes:
+      - flowdoctor_pgdata:/var/lib/postgresql/data
+
+volumes:
+  flowdoctor_pgdata:
