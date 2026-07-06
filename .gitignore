@@ -37,3 +37,6 @@ Thumbs.db
 
 # Kubernetes local
 kubeconfig
+
+# Local data (not committed - regenerable via ingestion script)
+backend/data/
