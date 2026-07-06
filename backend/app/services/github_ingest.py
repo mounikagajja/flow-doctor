@@ -1,10 +1,10 @@
 """
-Phase 1: GitHub Actions data ingestion.
+Phase 1 (extended): GitHub Actions data ingestion + DB load.
 
-Pulls workflow run history for a configured repo, identifies failed runs,
-and fetches the raw logs for the failed jobs within those runs. Saves
-everything as JSON/text files locally so the data can be inspected before
-Phase 2 (database schema) is designed around it.
+Pulls workflow run history for a configured repo, fetches jobs for every
+run, and pulls raw failure logs for any failed jobs. Writes everything
+into Postgres (workflow_runs, jobs, failure_logs) via SQLAlchemy, and
+also keeps the original JSON/log file output as a raw audit trail.
 
 Run from the `backend/` directory:
     python -m app.services.github_ingest
@@ -17,6 +17,9 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
+
+from app.db.session import SessionLocal
+from app.models.models import FailureLog, Job, WorkflowRun
 
 load_dotenv()
 
@@ -41,6 +44,13 @@ def _headers() -> dict:
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    """GitHub returns ISO 8601 timestamps like '2026-04-21T23:12:05Z'."""
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def fetch_workflow_runs(owner: str, repo: str, per_page: int = 100) -> list[dict]:
@@ -87,16 +97,65 @@ def fetch_job_logs(owner: str, repo: str, job_id: int) -> str:
         return response.text
 
 
+def _upsert_workflow_run(session, owner: str, repo: str, run: dict) -> None:
+    """Insert or update a workflow_runs row. Merge makes re-ingestion idempotent."""
+    row = WorkflowRun(
+        id=run["id"],
+        owner=owner,
+        repo=repo,
+        workflow_name=run.get("name"),
+        run_number=run.get("run_number"),
+        event=run.get("event"),
+        status=run.get("status"),
+        conclusion=run.get("conclusion"),
+        head_branch=run.get("head_branch"),
+        head_sha=run.get("head_sha"),
+        html_url=run.get("html_url"),
+        created_at=_parse_dt(run.get("created_at")),
+        updated_at=_parse_dt(run.get("updated_at")),
+        run_started_at=_parse_dt(run.get("run_started_at")),
+    )
+    session.merge(row)
+
+
+def _upsert_job(session, run_id: int, job: dict) -> None:
+    row = Job(
+        id=job["id"],
+        run_id=run_id,
+        name=job.get("name"),
+        status=job.get("status"),
+        conclusion=job.get("conclusion"),
+        html_url=job.get("html_url"),
+        started_at=_parse_dt(job.get("started_at")),
+        completed_at=_parse_dt(job.get("completed_at")),
+    )
+    session.merge(row)
+
+
+def _upsert_failure_log(session, job_id: int, log_text: str) -> None:
+    row = FailureLog(
+        job_id=job_id,
+        log_text=log_text,
+        ingested_at=datetime.now(timezone.utc),
+    )
+    # There's a unique constraint on job_id, so check for an existing row
+    # first rather than relying on merge (FailureLog's PK is its own id,
+    # not job_id, so merge alone would create a duplicate row per re-run).
+    existing = session.query(FailureLog).filter_by(job_id=job_id).first()
+    if existing:
+        existing.log_text = log_text
+        existing.ingested_at = row.ingested_at
+    else:
+        session.add(row)
+
+
 def ingest(owner: str, repo: str) -> dict:
     """
     Full ingestion pass:
-    1. Pull all workflow runs.
-    2. Save the run list as-is (this becomes the input for Phase 2's DB schema).
-    3. For every run that failed, pull its jobs.
-    4. For every job that failed, pull its raw log and save it to disk.
-
-    Returns a small summary dict so the caller can see what happened
-    without re-reading files from disk.
+    1. Pull all workflow runs; write each to workflow_runs (JSON file too).
+    2. For every run, pull its jobs; write each to jobs.
+    3. For every job that failed, pull its raw log; write to failure_logs
+       (and to a local .log file).
     """
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -109,43 +168,61 @@ def ingest(owner: str, repo: str) -> dict:
     runs_file = RUNS_DIR / f"runs_{timestamp}.json"
     with open(runs_file, "w", encoding="utf-8") as f:
         json.dump(runs, f, indent=2)
-    print(f"  Saved run list to {runs_file}")
+    print(f"  Saved raw run list to {runs_file}")
 
-    failed_runs = [r for r in runs if r.get("conclusion") == "failure"]
-    print(f"  {len(failed_runs)} runs had conclusion == 'failure'.")
-
+    failed_runs_count = 0
+    total_jobs_count = 0
     failed_jobs_logged = 0
 
-    for run in failed_runs:
-        run_id = run["id"]
-        print(f"  Fetching jobs for failed run {run_id}...")
-        jobs = fetch_jobs_for_run(owner, repo, run_id)
+    session = SessionLocal()
+    try:
+        for run in runs:
+            run_id = run["id"]
+            _upsert_workflow_run(session, owner, repo, run)
 
-        failed_jobs = [j for j in jobs if j.get("conclusion") == "failure"]
+            if run.get("conclusion") == "failure":
+                failed_runs_count += 1
 
-        for job in failed_jobs:
-            job_id = job["id"]
-            job_name = job.get("name", "unknown_job")
-            print(f"    Fetching logs for failed job: {job_name} ({job_id})")
+            print(f"  Fetching jobs for run {run_id}...")
+            jobs = fetch_jobs_for_run(owner, repo, run_id)
+            total_jobs_count += len(jobs)
 
-            try:
-                log_text = fetch_job_logs(owner, repo, job_id)
-            except httpx.HTTPStatusError as e:
-                print(f"    Could not fetch logs for job {job_id}: {e}")
-                continue
+            for job in jobs:
+                job_id = job["id"]
+                _upsert_job(session, run_id, job)
 
-            safe_name = "".join(c if c.isalnum() else "_" for c in job_name)
-            log_file = LOGS_DIR / f"run{run_id}_job{job_id}_{safe_name}.log"
-            with open(log_file, "w", encoding="utf-8") as f:
-                f.write(log_text)
+                if job.get("conclusion") == "failure":
+                    job_name = job.get("name", "unknown_job")
+                    print(f"    Fetching logs for failed job: {job_name} ({job_id})")
 
-            failed_jobs_logged += 1
+                    try:
+                        log_text = fetch_job_logs(owner, repo, job_id)
+                    except httpx.HTTPStatusError as e:
+                        print(f"    Could not fetch logs for job {job_id}: {e}")
+                        continue
+
+                    _upsert_failure_log(session, job_id, log_text)
+
+                    safe_name = "".join(c if c.isalnum() else "_" for c in job_name)
+                    log_file = LOGS_DIR / f"run{run_id}_job{job_id}_{safe_name}.log"
+                    with open(log_file, "w", encoding="utf-8") as f:
+                        f.write(log_text)
+
+                    failed_jobs_logged += 1
+
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
 
     summary = {
         "owner": owner,
         "repo": repo,
         "total_runs": len(runs),
-        "failed_runs": len(failed_runs),
+        "failed_runs": failed_runs_count,
+        "total_jobs": total_jobs_count,
         "failed_jobs_with_logs_saved": failed_jobs_logged,
         "runs_file": str(runs_file),
         "logs_dir": str(LOGS_DIR),
